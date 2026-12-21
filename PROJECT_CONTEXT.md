@@ -73,7 +73,7 @@ Rules for AI integration:
 | Frontend UI | React 19 + TypeScript | Installed (Milestone 1) |
 | Build & Dev Tooling | Vite 8 | Installed (Milestone 1) |
 | Linting | Oxlint | Installed (Milestone 1) |
-| Database & Auth | Supabase (PostgreSQL + Auth + RLS) | Planned (Milestone 2) |
+| Database & Auth | Supabase (PostgreSQL + Auth + RLS) | Client configured; 4 core tables (`stores`, `products`, `orders`, `order_items`), initial RLS, indexes & triggers applied in Supabase; additive columns & RPCs pending |
 | Backend / API Logic | Node.js services where needed | Planned |
 | Automation & Notifications | n8n | Planned (Milestone 9) |
 | Natural-Language Interface | AI API (server-side only) | Planned (Milestone 8) |
@@ -106,9 +106,9 @@ Development starts **locally first**; cloud deployment follows once the MVP is r
 ## 8. Ordered MVP Priorities
 
 1. **Project foundation** *(Complete)*
-2. **Database design and Supabase integration** *(Current — schema proposal drafted in `DATABASE_DESIGN.md`)*
-3. Product catalogue and inventory management
-4. Retailer dashboard
+2. **Database design and Supabase integration** *(Complete for initial read-only catalogue & retailer auth — `.env.local` configured, 4 core tables + RLS + indexes + triggers live, 5 sample products loading cleanly from Supabase. Pending: additive columns & the 3 secure RPCs for checkout/tracking/order management.)*
+3. **Product catalogue and inventory management** *(Student read-only catalogue complete; retailer product CRUD pending.)*
+4. **Retailer dashboard** *(In progress — email/password sign-in, session persistence via `onAuthStateChange`, protected dashboard shell showing signed-in email, sign-out, and return-to-catalogue navigation implemented. Pending: verify authenticated user owns a row in `public.stores` before exposing future retailer controls, plus product CRUD and order management.)*
 5. Student catalogue and shopping cart
 6. Order submission and order management
 7. Order status and collection information
@@ -125,3 +125,7 @@ Development starts **locally first**; cloud deployment follows once the MVP is r
 | 2026-12-21 | Plain modular CSS over a CSS framework for now | Keeps the initial setup minimal and easy to understand; a styling system (e.g., Tailwind CSS) can be evaluated later if UI complexity warrants it. |
 | 2026-12-21 | Oxlint (template default) | Ships pre-configured with Vite 8 template for fast linting with zero extra setup. |
 | 2026-12-21 | Guest ordering for MVP (optional accounts later) | Removes sign-up friction so students can order immediately with just name and contact number. Schema retains a nullable `customer_id` on `orders` so optional student accounts can be added later without breaking guest orders. |
+| 2026-12-21 | Fail-fast frontend Supabase client (`src/lib/supabase.ts`) | Validates `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` on import so misconfiguration surfaces clearly. Uses only the public anon key; no `service_role` key is ever placed in `VITE_*` variables. |
+| 2026-12-21 | Currency `NGN` with `NUMERIC(12,2)` in naira | Matches local pricing directly (`price_naira`, `unit_price_naira`, `total_naira`) with exact decimal arithmetic in PostgreSQL. Authoritative totals stay server-side in SQL. |
+| 2026-12-21 | Six order statuses (`pending`, `accepted`, `rejected`, `preparing`, `ready`, `collected`) | Covers the full pickup workflow without adding student self-cancellation complexity in MVP; stock is reserved at `pending` and restored atomically if rejected. |
+| 2026-12-21 | Simple state-based view switching for catalogue vs retailer auth shell | Avoids adding a routing dependency for two views while keeping the retailer dashboard strictly gated behind an active Supabase session. Revisit routing when URL-based tracking (`/track/<token>`) is built. |

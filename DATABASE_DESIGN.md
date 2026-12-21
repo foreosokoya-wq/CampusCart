@@ -1,12 +1,18 @@
-# CampusCart — Proposed Database Design (MVP)
+# CampusCart — Database Design & Schema Documentation (MVP)
 
-> **Status:** Proposal only — **do not execute SQL yet.** Review the schema, security model, and open decisions in Section 8 before we write Supabase migrations.
-
-This design targets **Supabase (PostgreSQL)** and prioritizes correctness, security, and simplicity for a **single-retailer, guest-ordering MVP**, while keeping clean extension points for multiple retailers and optional student accounts later.
+> **Status:** Initial 4 tables, RLS policies, indexes, and `updated_at` triggers are **already created and executed in Supabase**.
+> A read-only documentation copy of the applied column layout lives at [001_initial_schema_applied_reference.sql](file:///c:/Users/ASUS/Desktop/JavaScript/CampusCart/supabase/reference/001_initial_schema_applied_reference.sql) (**do not execute it again**).
+>
+> **Confirmed Decisions:**
+> - **Currency:** `NGN` (naira)
+> - **Price storage:** PostgreSQL `NUMERIC(12,2)` in naira
+> - **Ordering model:** Guest checkout for MVP (nullable `orders.customer_id` reserved for future optional student accounts)
+> - **Scale path:** One retailer initially (`stores` has 1 row); multi-retailer later adds more rows to `stores`
+> - **Order statuses:** `pending`, `accepted`, `rejected`, `preparing`, `ready`, `collected`
 
 ---
 
-## 1. Entity Relationship Overview
+## 1. Entity Relationship Overview (Existing Live Schema)
 
 ```mermaid
 erDiagram
@@ -17,138 +23,126 @@ erDiagram
 
     stores {
         uuid id PK
-        uuid owner_id FK "auth.users(id)"
-        text slug UK
+        uuid owner_user_id FK "auth.users(id)"
         text name
-        text currency
+        text description
         boolean is_active
-        boolean accepting_orders
+        timestamptz created_at
+        timestamptz updated_at
     }
 
     products {
         uuid id PK
         uuid store_id FK "stores(id)"
         text name
+        text description
         text category
-        integer price_cents
+        numeric price_naira "NUMERIC(12,2)"
         integer stock_quantity
         boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
     }
 
     orders {
         uuid id PK
         uuid store_id FK "stores(id)"
         uuid customer_id FK "nullable auth.users(id)"
+        text customer_name
+        text customer_phone
         text order_reference UK
         text tracking_token_hash UK
-        text customer_name
-        text customer_contact
         text status
-        integer total_cents
-        timestamptz estimated_collection_at
+        numeric total_naira "NUMERIC(12,2)"
+        text collection_note
+        timestamptz created_at
+        timestamptz updated_at
     }
 
     order_items {
         uuid id PK
         uuid order_id FK "orders(id)"
         uuid product_id FK "products(id)"
-        text product_name_snapshot
-        integer unit_price_cents
+        text product_name
         integer quantity
-        integer line_total_cents
+        numeric unit_price_naira "NUMERIC(12,2)"
+        timestamptz created_at
     }
 ```
 
-**How it scales cleanly later:**
-- One retailer initially = **1 row in `stores`**. Multi-retailer later simply adds more rows to `stores`; `products` and `orders` already carry `store_id`.
-- Guest ordering initially = `orders.customer_id` is `NULL`. Optional student accounts later populate `customer_id` from `auth.users(id)` while keeping guest orders working identically.
-- Note on multiple staff per store later: the MVP uses `stores.owner_id` (one retailer login). If a shop later needs multiple staff accounts, we can add a `store_members` table without changing `products`, `orders`, or `order_items`.
-
 ---
 
-## 2. Table Specifications
+## 2. Actual Existing Tables (Already Executed in Supabase)
+
+> Column names and `NUMERIC(12,2)` price types reflect the confirmed live schema. Because the original SQL was run directly in Supabase, always verify exact live constraint names, nullability, defaults, index names, and RLS policy predicates before applying additive `ALTER TABLE` or RPC migrations.
 
 ### 2.1 `stores`
 
-Represents a campus retailer. Initially contains a single row.
+Represents a campus retailer (initially 1 row).
 
-| Column | Type | Nullable | Default | Constraints / Notes |
-| --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | `gen_random_uuid()` | **PK** |
-| `owner_id` | `uuid` | No | — | **FK** → `auth.users(id)` (`ON DELETE RESTRICT`). Identifies the authenticated retailer owner for RLS. |
-| `name` | `text` | No | — | `CHECK (char_length(btrim(name)) BETWEEN 2 AND 100)` |
-| `slug` | `text` | No | — | **UNIQUE**. URL-safe identifier (e.g., `main-campus-shop`), `CHECK (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$')`. |
-| `description` | `text` | Yes | `NULL` | Short description shown to students. |
-| `pickup_location` | `text` | Yes | `NULL` | e.g., `"Student Union, Ground Floor"`. |
-| `currency` | `text` | No | `'USD'` *(confirm — see Section 8)* | ISO 4217 3-letter uppercase code: `CHECK (currency ~ '^[A-Z]{3}$')`. |
-| `is_active` | `boolean` | No | `true` | Lets the store be hidden without deleting records. |
-| `accepting_orders` | `boolean` | No | `true` | Quick pause switch when the shop closes or gets overwhelmed. |
-| `created_at` | `timestamptz` | No | `now()` | |
-| `updated_at` | `timestamptz` | No | `now()` | Maintained via `BEFORE UPDATE` trigger. |
-
-**Indexes:**
-- PK on `id`
-- Unique index on `slug`
-- Index on `owner_id` (speeds up retailer RLS checks)
-
----
+| Column | Purpose / Type | Notes |
+| --- | --- | --- |
+| `id` | `uuid` (PK) | Store identifier. |
+| `owner_user_id` | `uuid` (FK → `auth.users(id)`) | Authenticated retailer owner used for RLS authorization. |
+| `name` | `text` | Public store display name. |
+| `description` | `text` | Optional description shown to students. |
+| `is_active` | `boolean` | Controls whether the store is visible/active. |
+| `created_at` | `timestamptz` | Creation timestamp. |
+| `updated_at` | `timestamptz` | Maintained by `updated_at` trigger. |
 
 ### 2.2 `products`
 
-Inventory belonging to a specific store.
+Inventory belonging to a store.
 
-| Column | Type | Nullable | Default | Constraints / Notes |
-| --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | `gen_random_uuid()` | **PK** |
-| `store_id` | `uuid` | No | — | **FK** → `stores(id)` (`ON DELETE RESTRICT`). |
-| `name` | `text` | No | — | `CHECK (char_length(btrim(name)) BETWEEN 1 AND 120)` |
-| `description` | `text` | Yes | `NULL` | Optional details (size, brand, color). |
-| `category` | `text` | No | `'General'` | Simple text category for MVP filtering (e.g., `Stationery`, `Food`, `Toiletries`). Avoids an extra `categories` table for now. |
-| `price_cents` | `integer` | No | — | Stored in minor currency units (e.g., `250` = `$2.50`) to eliminate floating-point rounding bugs. `CHECK (price_cents >= 0)`. *(See Section 8 if you prefer `numeric(10, 2)`.)* |
-| `stock_quantity` | `integer` | No | `0` | Hard database safeguard against overselling: `CHECK (stock_quantity >= 0)`. |
-| `is_active` | `boolean` | No | `true` | Soft-hide/archive discontinued items instead of deleting them (preserves `order_items` history). |
-| `image_url` | `text` | Yes | `NULL` | Optional product photo URL (e.g., Supabase Storage later). |
-| `created_at` | `timestamptz` | No | `now()` | |
-| `updated_at` | `timestamptz` | No | `now()` | Maintained via `BEFORE UPDATE` trigger. |
-
-**Important composite key for cross-store integrity:**
-- `UNIQUE (id, store_id)` — allows `order_items` (or a future check) to guarantee a line item's product actually belongs to the same store as the order. *(Simple alternative: enforce in the `place_order` transaction; keeping `UNIQUE (id, store_id)` is cheap and enforces it structurally too.)*
-
-**Indexes:**
-- PK on `id`
-- Composite unique index on `(id, store_id)`
-- Partial index on `(store_id, category, name) WHERE is_active = true` (fast student catalogue browsing & filtering)
-- Index on `(store_id, stock_quantity)` (fast low-stock views in the retailer dashboard)
-
----
+| Column | Purpose / Type | Notes |
+| --- | --- | --- |
+| `id` | `uuid` (PK) | Product identifier. |
+| `store_id` | `uuid` (FK → `stores(id)`) | Owning store. |
+| `name` | `text` | Product display name. |
+| `description` | `text` | Optional details (size, brand, color). |
+| `category` | `text` | Simple category label for filtering (e.g., `Stationery`, `Food`, `Toiletries`). |
+| `price_naira` | `NUMERIC(12,2)` | Current authoritative price in naira (NGN). |
+| `stock_quantity` | `integer` | Available stock count (must stay `>= 0`). |
+| `is_active` | `boolean` | Soft-hide discontinued products instead of hard-deleting them. |
+| `created_at` | `timestamptz` | Creation timestamp. |
+| `updated_at` | `timestamptz` | Maintained by `updated_at` trigger. |
 
 ### 2.3 `orders`
 
-One order placed by a guest student (or, later, an authenticated student) at a single store.
+One guest (or future signed-in student) order at a single store.
 
-| Column | Type | Nullable | Default | Constraints / Notes |
-| --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | `gen_random_uuid()` | **PK** |
-| `store_id` | `uuid` | No | — | **FK** → `stores(id)` (`ON DELETE RESTRICT`). |
-| `customer_id` | `uuid` | **Yes** | `NULL` | **FK** → `auth.users(id)` (`ON DELETE SET NULL`). Reserved for future optional student accounts. Always `NULL` for guest orders. |
-| `order_reference` | `text` | No | — | **UNIQUE**. Short, human-friendly reference shown to students and retailers at pickup (e.g., `CC-7K4M9P`, using unambiguous uppercase characters excluding `0/O/1/I`). |
-| `tracking_token_hash` | `text` | No | — | **UNIQUE**. SHA-256 hex digest of a high-entropy random tracking token (e.g., 32 random bytes, base64url-encoded). The raw token is returned **once** on order creation and never stored in plaintext. |
-| `customer_name` | `text` | No | — | **Private.** `CHECK (char_length(btrim(customer_name)) BETWEEN 2 AND 100)`. |
-| `customer_contact` | `text` | No | — | **Private.** Phone/WhatsApp number for retailer follow-up: `CHECK (char_length(btrim(customer_contact)) BETWEEN 7 AND 25)`. |
-| `status` | `text` | No | `'pending'` | `CHECK (status IN ('pending', 'accepted', 'rejected', 'preparing', 'ready', 'collected'))`. Uses `CHECK` instead of PostgreSQL `ENUM` because it is much easier to evolve in migrations. |
-| `total_cents` | `integer` | No | — | Authoritative order total computed server-side from `order_items`: `CHECK (total_cents >= 0)`. |
-| `currency` | `text` | No | — | Snapshot of `stores.currency` at order time: `CHECK (currency ~ '^[A-Z]{3}$')`. |
-| `customer_note` | `text` | Yes | `NULL` | Optional short note from the student (e.g., `"Blue ink if available"`), `CHECK (char_length(customer_note) <= 300)`. |
-| `collection_note` | `text` | Yes | `NULL` | Retailer-set pickup instructions or rejection reason, visible on the order tracking page. `CHECK (char_length(collection_note) <= 300)`. |
-| `estimated_collection_at` | `timestamptz` | Yes | `NULL` | Retailer-confirmed or estimated pickup time. |
-| `accepted_at` | `timestamptz` | Yes | `NULL` | Set when transitioning to `accepted`. |
-| `rejected_at` | `timestamptz` | Yes | `NULL` | Set when transitioning to `rejected`. |
-| `ready_at` | `timestamptz` | Yes | `NULL` | Set when transitioning to `ready`. |
-| `collected_at` | `timestamptz` | Yes | `NULL` | Set when transitioning to `collected`. |
-| `created_at` | `timestamptz` | No | `now()` | |
-| `updated_at` | `timestamptz` | No | `now()` | Maintained via `BEFORE UPDATE` trigger. |
+| Column | Purpose / Type | Notes |
+| --- | --- | --- |
+| `id` | `uuid` (PK) | Internal order identifier (never exposed in public tracking). |
+| `store_id` | `uuid` (FK → `stores(id)`) | Store receiving the order. |
+| `customer_id` | `uuid` (nullable FK → `auth.users(id)`) | Reserved for future optional student accounts; `NULL` for guest orders. |
+| `customer_name` | `text` | **Private.** Guest student's name for pickup verification. |
+| `customer_phone` | `text` | **Private.** Guest student's phone/WhatsApp number. |
+| `order_reference` | `text` (unique) | Human-friendly pickup reference shown to student and retailer. |
+| `tracking_token_hash` | `text` (unique) | SHA-256 hash of the private tracking token (raw token never stored). |
+| `status` | `text` | One of: `pending`, `accepted`, `rejected`, `preparing`, `ready`, `collected`. |
+| `total_naira` | `NUMERIC(12,2)` | Authoritative total in naira, calculated server-side inside the checkout transaction. |
+| `collection_note` | `text` | Retailer pickup instructions or rejection reason. |
+| `created_at` | `timestamptz` | Order creation timestamp. |
+| `updated_at` | `timestamptz` | Maintained by `updated_at` trigger. |
 
-**Order lifecycle (valid status transitions):**
+### 2.4 `order_items`
+
+Line items snapshot at the time an order is placed.
+
+| Column | Purpose / Type | Notes |
+| --- | --- | --- |
+| `id` | `uuid` (PK) | Line item identifier. |
+| `order_id` | `uuid` (FK → `orders(id)`) | Parent order. |
+| `product_id` | `uuid` (FK → `products(id)`) | Referenced product (`ON DELETE RESTRICT` preserves history). |
+| `product_name` | `text` | Snapshot of product name at order time. |
+| `quantity` | `integer` | Units ordered (`> 0`). |
+| `unit_price_naira` | `NUMERIC(12,2)` | Snapshot of `products.price_naira` at order time. |
+| `created_at` | `timestamptz` | Creation timestamp. |
+
+---
+
+## 3. Order Lifecycle
 
 ```mermaid
 stateDiagram-v2
@@ -161,203 +155,99 @@ stateDiagram-v2
     ready --> collected : Student picks up order
 ```
 
-- Terminal states: `rejected` and `collected` cannot transition further.
-- Status transitions and timestamp updates should be enforced inside a retailer-only PostgreSQL function (e.g., `update_order_status`), not trusted from the browser.
-
-**Indexes:**
-- PK on `id`
-- Unique index on `order_reference`
-- Unique index on `tracking_token_hash`
-- Composite unique index on `(id, store_id)` (supports same-store FK from `order_items` if desired)
-- Index on `(store_id, status, created_at DESC)` (primary retailer dashboard queue query)
-- Partial index on `customer_id WHERE customer_id IS NOT NULL` (future "My Orders" query for signed-in students)
+- **Terminal states:** `rejected` and `collected` cannot transition further.
+- Status transitions and stock restoration must execute inside a retailer-only PostgreSQL RPC (`update_order_status`), not via direct browser updates.
 
 ---
 
-### 2.4 `order_items`
+## 4. Guest Ordering & Inventory Protection Design
 
-Line items captured at the exact moment an order is placed.
+### Guest checkout flow (via future `place_order` RPC)
+1. Student browses active products and builds a cart in the browser.
+2. Student enters `customer_name` and `customer_phone` (plus optional note once added).
+3. Frontend calls `place_order(...)` with **only** store ID, customer details, and `[{ product_id, quantity }]` — **never** prices or totals.
+4. Inside one PostgreSQL transaction:
+   - Validate store is active (and `accepting_orders = true` once added).
+   - Validate cart (non-empty, positive integer quantities, no duplicate `product_id`s, sane per-line/per-order caps).
+   - Lock target `products` rows with **`ORDER BY id FOR UPDATE`** (prevents deadlocks and overselling).
+   - Verify each requested product exists in that store, is active, and has `stock_quantity >= quantity`.
+   - Decrement `stock_quantity` atomically.
+   - Copy authoritative `name` and `price_naira` into `order_items` and compute `total_naira` server-side using PostgreSQL `NUMERIC(12,2)` arithmetic.
+   - Generate a unique human-friendly `order_reference` and high-entropy `tracking_token`; store only `sha256(tracking_token)` in `tracking_token_hash`.
+   - Insert `orders` and `order_items` and return confirmation + raw `tracking_token` **once**.
 
-| Column | Type | Nullable | Default | Constraints / Notes |
+### Private tracking flow (via future `get_order_tracking` RPC)
+- Accepts `p_tracking_token`, hashes it with SHA-256, and matches `orders.tracking_token_hash`.
+- Returns **only non-PII fields**: `order_reference`, `status`, `total_naira`, `collection_note`, timestamps, pickup/store info, and `order_items` (`product_name`, `quantity`, `unit_price_naira`, computed line total).
+- **Never** returns `customer_name`, `customer_phone`, `customer_id`, internal `id`, or `tracking_token_hash`.
+
+### Stock restoration on rejection (via future `update_order_status` RPC)
+- Verifies caller owns the store (`stores.owner_user_id = auth.uid()`).
+- Locks the order row `FOR UPDATE` and validates the transition.
+- When transitioning `pending → rejected`, atomically adds each `order_items.quantity` back to `products.stock_quantity` (locking products in `ORDER BY product_id` order). Because `rejected` is terminal, stock cannot be double-restored.
+
+### Note on `NUMERIC(12,2)` in TypeScript
+- PostgreSQL `NUMERIC(12,2)` is authoritative for prices and totals.
+- Do all authoritative calculations in PostgreSQL (and avoid floating-point accumulation bugs when displaying/formatting naira amounts on the frontend).
+
+---
+
+## 5. Security & RLS Model
+
+Initial RLS policies are already enabled in Supabase. The intended access matrix is:
+
+| Table | Role | Allowed Access |
+| --- | --- | --- |
+| `stores` | `anon` / public | Read active store display info only — **do not expose `owner_user_id`**. |
+| `stores` | Retailer (`authenticated`) | `SELECT` / `UPDATE` where `owner_user_id = auth.uid()`. |
+| `products` | `anon` / public | `SELECT` where `is_active = true` and store is active. |
+| `products` | Retailer (`authenticated`) | `SELECT` / `INSERT` / `UPDATE` where caller owns `store_id`. No hard `DELETE` (use `is_active = false`). |
+| `orders` | `anon` | **None directly.** Must use `place_order(...)` and `get_order_tracking(...)`. |
+| `orders` | Retailer (`authenticated`) | `SELECT` own store's orders. Mutations go through `update_order_status(...)` RPC. |
+| `orders` | Future student (`authenticated`) | *(Later)* `SELECT` where `customer_id = auth.uid()`. |
+| `order_items` | `anon` | **None directly.** Accessed only through `place_order(...)` and `get_order_tracking(...)`. |
+| `order_items` | Retailer (`authenticated`) | `SELECT` own store's order items. Immutable after creation (no `INSERT`/`UPDATE`/`DELETE`). |
+
+---
+
+## 6. Additional Columns & Protections Needed (Before Checkout & Order Management)
+
+None of the existing tables need to be recreated. Below are the exact **additive** additions and security checks recommended next:
+
+### 6.1 Additional columns (small additive `ALTER TABLE` changes)
+
+| Table | Column | Type | Priority | Why it is needed |
 | --- | --- | --- | --- | --- |
-| `id` | `uuid` | No | `gen_random_uuid()` | **PK** |
-| `order_id` | `uuid` | No | — | **FK** → `orders(id)` (`ON DELETE CASCADE`). |
-| `store_id` | `uuid` | No | — | Denormalized from `orders` for structural same-store safety (see composite FKs below). |
-| `product_id` | `uuid` | No | — | **FK** → `products(id)` (`ON DELETE RESTRICT`). Prevents deleting a product referenced by past orders (use `is_active = false` instead). |
-| `product_name_snapshot` | `text` | No | — | Product name copied at order time so renaming a product never rewrites historical receipts. |
-| `unit_price_cents` | `integer` | No | — | Authoritative price copied from `products.price_cents` inside the transaction: `CHECK (unit_price_cents >= 0)`. |
-| `quantity` | `integer` | No | — | `CHECK (quantity > 0)`. |
-| `line_total_cents` | `integer` | No | *(generated)* | `GENERATED ALWAYS AS (unit_price_cents * quantity) STORED`. Guarantees line totals can never drift out of sync with price × quantity. |
-| `created_at` | `timestamptz` | No | `now()` | |
+| `stores` | `accepting_orders` | `boolean NOT NULL DEFAULT true` | **Recommended before checkout** | Lets the retailer pause incoming guest orders when closed or busy without hiding the catalogue. |
+| `stores` | `pickup_location` | `text` (nullable) | **Recommended before checkout** | Displayed on confirmation and tracking pages so students know where to collect. |
+| `orders` | `estimated_collection_at` | `timestamptz` (nullable) | **Needed for retailer order mgmt** | Directly supports the MVP requirement to show estimated or retailer-confirmed collection times. |
+| `orders` | `customer_note` | `text` (nullable) | Optional (nice for checkout) | Short guest note at checkout (e.g., `"Blue ink preferred"`). |
+| `orders` | `accepted_at`, `rejected_at`, `ready_at`, `collected_at` | `timestamptz` (nullable) | **Recommended for order mgmt** | Gives accurate status timeline timestamps and supports basic sales/fulfilment reporting without an extra audit table. |
+| `products` | `image_url` | `text` (nullable) | Defer until needed | Product images when ready; not required for MVP checkout. |
+| `order_items` | `store_id` | `uuid` | Defer until multi-retailer | Optional composite FK `(order_id, store_id)` / `(product_id, store_id)` to enforce same-store items structurally; for single-store MVP, `place_order` validates the match. |
+| `order_items` | `line_total_naira` | `NUMERIC(12,2)` (generated) | Optional | `GENERATED ALWAYS AS (unit_price_naira * quantity) STORED`. Can also be computed on the fly in RPCs/queries. |
 
-**Key constraints:**
-- `UNIQUE (order_id, product_id)` — prevents duplicate rows for the same product inside a single order (cart merges quantities before submit; the RPC should also validate/reject duplicate `product_id` entries).
-- Composite FK `(order_id, store_id)` → `orders(id, store_id)` and `(product_id, store_id)` → `products(id, store_id)` — guarantees at the database level that an order can **never** contain a product from a different store. *(Optional for single-store MVP, cheap insurance for multi-store later.)*
+### 6.2 Missing RPC functions (required before live checkout/order management)
+1. **`place_order(...)`** — `SECURITY DEFINER`, executable by `anon, authenticated`.
+2. **`get_order_tracking(p_tracking_token text)`** — `SECURITY DEFINER`, executable by `anon, authenticated`.
+3. **`update_order_status(...)`** — `SECURITY DEFINER`, executable by `authenticated` only.
 
-**Indexes:**
-- PK on `id`
-- Unique index on `(order_id, product_id)`
-- Index on `product_id` (fast lookup when checking sales history or protecting deletes)
-
----
-
-## 3. How Guest Ordering & Secure Tracking Work
-
-Because students do not log in, we must carefully separate **who can place an order**, **who can view a human-friendly reference**, and **who can see private customer information**.
-
-### Placing a guest order
-1. Student browses active products (public read) and builds a cart in the browser (`localStorage` or React state).
-2. At checkout, the student enters `customer_name`, `customer_contact`, and optional `customer_note`.
-3. The frontend submits **only** `{ store_id, customer_name, customer_contact, customer_note, items: [{ product_id, quantity }] }` to a PostgreSQL RPC function `place_order(...)` (`SECURITY DEFINER`).
-   - Prices and totals sent by the browser are **ignored** (never accepted as input).
-4. Inside one database transaction, `place_order(...)`:
-   - Checks the store exists, `is_active = true`, and `accepting_orders = true`.
-   - Validates and reserves stock safely (see Section 4).
-   - Computes authoritative `unit_price_cents`, `line_total_cents`, and `total_cents`.
-   - Generates a unique human-friendly `order_reference` (e.g., `CC-7K4M9P`).
-   - Generates a high-entropy `tracking_token` (32 cryptographically random bytes, URL-safe), stores **only** `sha256(tracking_token)` in `tracking_token_hash`.
-   - Inserts into `orders` and `order_items`.
-5. `place_order(...)` returns a safe confirmation payload **once**:
-   - `order_reference`
-   - `tracking_token` (used in the URL, e.g., `/track/<tracking_token>`, and saved in the student's browser storage if convenient)
-   - `status` (`'pending'`)
-   - `total_cents`, `currency`, `items` (name, quantity, unit price, line total), `pickup_location`
-
-### Secure order tracking (no PII leaked)
-- Public tracking calls `get_order_tracking(p_tracking_token text)` (`SECURITY DEFINER`).
-- The function hashes `p_tracking_token` with SHA-256 and looks up `orders.tracking_token_hash`.
-- If found, it returns **only non-PII status fields**:
-  - `order_reference`, `status`, `currency`, `total_cents`
-  - `store_name`, `pickup_location`
-  - `estimated_collection_at`, `collection_note`
-  - `created_at`, `accepted_at`, `rejected_at`, `ready_at`, `collected_at`
-  - `items`: `product_name_snapshot`, `quantity`, `unit_price_cents`, `line_total_cents`
-- It **never** returns `customer_name`, `customer_contact`, `customer_id`, internal `id`, or `tracking_token_hash`.
-- Because `tracking_token` has 256 bits of entropy, an attacker cannot guess or enumerate another student's order even if they know sequential or short `order_reference` codes.
-- **What if a student loses their tracking link?** They simply show their `order_reference` (or give their name/number) directly to the retailer at the shop counter. That keeps the MVP simple without needing SMS OTP or email verification.
-
-### Future optional student accounts
-- When optional accounts are added, authenticated requests pass `auth.uid()` into `place_order(...)`, which stores `customer_id = auth.uid()` while still supporting `NULL` for guests.
-- A signed-in student can then view their own past orders via an RLS policy (`customer_id = auth.uid()`).
-
----
-
-## 4. Inventory Protection & Overselling Prevention
-
-Campus shops experience bursts (e.g., break time or right after lectures) where two students try to buy the last notebook at the exact same instant.
-
-### Strategy: Reserve stock immediately inside an atomic transaction
-
-When `place_order(...)` runs inside PostgreSQL:
-
-1. **Deduplicate & validate input:** reject empty carts, `quantity <= 0`, duplicate `product_id`s, or excessive cart/quantity sizes (e.g., max 50 distinct items per order — helps prevent abuse).
-2. **Lock target product rows in deterministic order (`ORDER BY id`):**
-   ```sql
-   SELECT id, name, price_cents, stock_quantity, is_active
-   FROM products
-   WHERE store_id = p_store_id
-     AND id = ANY(v_product_ids)
-   ORDER BY id
-   FOR UPDATE;
-   ```
-   - `ORDER BY id` guarantees two concurrent transactions always lock rows in the same order, **preventing deadlocks**.
-   - `FOR UPDATE` serializes concurrent orders touching the same product row.
-3. **Verify existence, active flag, and stock:**
-   - Every requested product must exist, belong to `p_store_id`, and have `is_active = true`.
-   - For each item, verify `stock_quantity >= requested_quantity`. If any item lacks stock, raise an error — PostgreSQL rolls back the **entire** transaction so no partial order or partial stock deduction occurs.
-4. **Deduct stock atomically:**
-   ```sql
-   UPDATE products
-   SET stock_quantity = stock_quantity - v_item.quantity
-   WHERE id = v_item.product_id
-     AND stock_quantity >= v_item.quantity;
-   ```
-   - Even if the logic were ever refactored, the `stock_quantity >= v_item.quantity` predicate **and** the table's `CHECK (stock_quantity >= 0)` constraint make negative stock impossible.
-5. **Insert `orders` and `order_items` in the same transaction** using the locked `name` and `price_cents` values from step 2.
-
-### Restoring stock on rejection
-- When the retailer rejects a `pending` order via a retailer-only RPC `update_order_status(p_order_id, 'rejected', p_note)`:
-  - Lock the order row (`FOR UPDATE`).
-  - Confirm the caller owns the order's store (`owner_id = auth.uid()`).
-  - Confirm current status is `'pending'` (so rejecting twice can **never** double-restore stock).
-  - Update `status = 'rejected'`, `rejected_at = now()`, `collection_note = p_note`.
-  - Add each `order_items.quantity` back to `products.stock_quantity` in the same transaction (again locking products in `ORDER BY product_id` order).
-
-> **Trade-off (worth knowing):** Reserving stock immediately at `pending` prevents the retailer from accepting two orders for the last item. The only downside is that spam/uncollected orders temporarily hold stock until the retailer rejects them. For a single campus shop with a human retailer reviewing orders, this is the cleanest, safest MVP model. Adding simple rate limiting (and/or a per-order item cap) mitigates spam risk.
-
----
-
-## 5. Preserving Historical Prices & Data Integrity
-
-- **Price changes:** `order_items.unit_price_cents` stores a snapshot of `products.price_cents` at checkout. Updating a product's price tomorrow never changes past orders or sales totals.
-- **Line totals:** `order_items.line_total_cents` is a PostgreSQL generated column (`unit_price_cents * quantity`), so it is always exact.
-- **Product renames:** `order_items.product_name_snapshot` preserves what the student actually ordered.
-- **Product deletion:** `order_items.product_id` uses `ON DELETE RESTRICT`. Discontinued items are archived by setting `products.is_active = false`, never hard-deleted if referenced by orders.
-- **Store deletion:** `products.store_id` and `orders.store_id` use `ON DELETE RESTRICT` to prevent accidental loss of order history.
-
----
-
-## 6. Row Level Security (RLS) Plan
-
-RLS will be **enabled on all 4 tables**, following a **deny-by-default** model.
-
-| Table | Role | Operation | Policy / Access Method |
-| --- | --- | --- | --- |
-| `stores` | `anon` / `authenticated` | `SELECT` | Allowed only for `is_active = true` **via a public view or explicit column grant** so `owner_id` is not unnecessarily exposed. |
-| `stores` | Retailer (`authenticated`) | `SELECT`, `UPDATE` | Allowed where `owner_id = auth.uid()`. (`INSERT`/`DELETE` controlled during store onboarding / admin setup.) |
-| `products` | `anon` / `authenticated` | `SELECT` | Allowed only where `is_active = true` and parent store is active. |
-| `products` | Retailer (`authenticated`) | `SELECT`, `INSERT`, `UPDATE` | Allowed where `EXISTS (SELECT 1 FROM stores s WHERE s.id = products.store_id AND s.owner_id = auth.uid())`. No hard `DELETE` policy (use `is_active = false`). |
-| `orders` | `anon` | Direct table access | **NONE.** Guests cannot `SELECT`, `INSERT`, `UPDATE`, or `DELETE` `orders` directly. They must use `place_order(...)` and `get_order_tracking(...)`. |
-| `orders` | Retailer (`authenticated`) | `SELECT` | Allowed where the caller owns `orders.store_id`. |
-| `orders` | Retailer (`authenticated`) | `UPDATE` | **Via `update_order_status(...)` RPC** (validates allowed transitions, timestamps, and stock restoration on rejection). Direct `UPDATE` limited or revoked so stock invariants cannot be bypassed. |
-| `orders` | Future student (`authenticated`) | `SELECT` | *(Later)* Allowed where `customer_id = auth.uid()`. |
-| `order_items` | `anon` | Direct table access | **NONE.** Accessed only through `place_order(...)` and `get_order_tracking(...)`. |
-| `order_items` | Retailer (`authenticated`) | `SELECT` | Allowed where the caller owns `order_items.store_id`. No direct `INSERT`/`UPDATE`/`DELETE` (items are immutable once placed). |
-
-### RPC security checklist (when we implement migrations)
-- Explicitly set `SET search_path = public, pg_temp` on every `SECURITY DEFINER` function.
-- `REVOKE ALL ON FUNCTION ... FROM PUBLIC;` and grant `EXECUTE` only to the intended roles (`anon, authenticated` for `place_order` / `get_order_tracking`; `authenticated` only for `update_order_status`).
-- Never return `customer_name`, `customer_contact`, or `tracking_token_hash` from any `anon`-accessible function.
-- Note that `anon` key in Supabase is safe to use in the frontend **only because** RLS and carefully scoped RPCs guard every table. Never put the `service_role` key in frontend code.
-
----
-
-## 7. Example Queries Supported Cleanly
-
-- **Student catalogue:** Active products for a store, filtered by category, ordered by name (served by partial index on `(store_id, category, name) WHERE is_active = true`).
-- **Retailer incoming order queue:** Pending/accepted/preparing/ready orders newest-first (served by `(store_id, status, created_at DESC)`).
-- **Basic retailer sales summary:** Sum of `orders.total_cents` and count of orders where `status = 'collected'` within a date range (no extra analytics table required for MVP).
-- **AI chatbot product lookups:** Read-only queries against `products` (name, category, `price_cents`, `stock_quantity`) and deterministic price calculation in backend logic.
-
----
-
-## 8. Assumptions & Decisions Needing Your Approval
-
-Before we create the Supabase migration SQL, please confirm your preferences on these points:
-
-1. **Currency & price storage format**
-   - *Proposal:* Store `currency` on `stores` (ISO code like `'USD'`, `'GBP'`, `'NGN'`, etc.) and store prices/totals as **integer minor units** (`price_cents`, `unit_price_cents`, `total_cents`) to avoid rounding errors.
-   - *Questions:* Which currency will the initial campus retailer use? Are you happy with integer minor units (e.g., `250` = `$2.50`), or would you prefer `numeric(10, 2)`? (Note: if a currency doesn't use sub-units, we can name the column `price_minor` or keep `numeric(10, 2)`.)
-
-2. **Contact number format**
-   - *Proposal:* `customer_contact` is stored as trimmed `text` (7–25 characters) with a light length check so local and international formats work cleanly (e.g., phone or WhatsApp).
-   - *Question:* Should we normalize/validate for a specific country format, or keep it flexible for the MVP?
-
-3. **Order cancellation & stock hold on `pending`**
-   - *Proposal:* Only the 6 requested statuses (`pending`, `accepted`, `rejected`, `preparing`, `ready`, `collected`). Stock is reserved when the order is placed (`pending`) and automatically restored if the retailer sets the order to `rejected`.
-   - *Question:* Should we keep it at those 6 statuses (no student self-cancellation in MVP), and do you agree with reserving stock immediately at `pending`?
-
-4. **Per-order abuse protection for guest checkout**
-   - Because guests do not log in, someone could technically submit fake orders to tie up stock.
-   - *Proposal:* For MVP, add sensible caps inside `place_order(...)` (e.g., max 20 units per product line, max 30 items per order) and let the retailer toggle `stores.accepting_orders = false` or reject fake orders. Later, when Node.js / Edge Functions / CAPTCHA are in place, we can add IP/phone rate limiting.
-   - *Question:* Are simple quantity caps + retailer pause switch enough for the first pilot?
-
-5. **Supabase setup choice**
-   - *Question:* For Milestone 2 implementation, will you use a hosted Supabase project (cloud) or local Supabase CLI (requires Docker)?
-
-6. **Cross-store composite foreign keys (`store_id` on `order_items`)**
-   - *Proposal:* Include `store_id` on `order_items` with composite FKs so an order can never reference a product from a different store.
-   - *Alternative:* Omit `store_id` from `order_items` to make the table slightly smaller and rely on `place_order(...)` to verify the store match. (Including it is only one column and guarantees integrity at the DB level.)
-
-7. **Retailer editing orders**
-   - *Proposal:* Orders and `order_items` are immutable after submission (only `status`, timestamps, `estimated_collection_at`, and `collection_note` change). If a student wants to change items, the retailer rejects the order and the student places a new one. This keeps MVP inventory accounting simple and auditable.
+### 6.3 Security & integrity checks to confirm on existing database
+- **No direct `anon` access** to `orders` or `order_items` (confirm zero policies/grants for `anon`).
+- **No direct retailer `UPDATE` on `orders`** that could bypass `update_order_status(...)` (transition rules, timestamps, and stock restoration on rejection).
+- **No direct `INSERT`/`UPDATE`/`DELETE` on `order_items`** (immutable history).
+- **Protect `stores.owner_user_id`** from public `anon` reads (via a `public_stores` view or column-level `SELECT` grant).
+- **No hard `DELETE` on `products`** referenced by orders (`ON DELETE RESTRICT` + archive with `is_active = false`).
+- **Confirm `CHECK` constraints** exist for:
+  - `products.price_naira >= 0`, `products.stock_quantity >= 0`
+  - `order_items.quantity > 0`, `order_items.unit_price_naira >= 0`
+  - `orders.total_naira >= 0`
+  - `orders.status IN ('pending', 'accepted', 'rejected', 'preparing', 'ready', 'collected')`
+  - Sensible trimmed length checks on `customer_name`, `customer_phone`, `collection_note` (and `customer_note` if added)
+- **Confirm `UNIQUE` constraints** on `orders.order_reference`, `orders.tracking_token_hash`, and `order_items (order_id, product_id)`.
+- **Confirm `ON DELETE` rules:** `RESTRICT` on `products.store_id`, `orders.store_id`, `order_items.product_id`; `SET NULL` on `orders.customer_id`.
+- **RPC hardening when implemented:**
+  - `SET search_path = public, pg_temp` on every `SECURITY DEFINER` function.
+  - `REVOKE ALL ON FUNCTION ... FROM PUBLIC;` then explicit `GRANT EXECUTE` per intended role.
+  - Confirm `pgcrypto` extension is available (typically under `extensions` in Supabase) for random tracking tokens and SHA-256 hashing.
+  - Enforce per-order caps in `place_order` (e.g., max distinct items per order and max units per line) to limit guest-checkout stock-holding abuse.
