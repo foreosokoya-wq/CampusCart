@@ -107,10 +107,10 @@ Development starts **locally first**; cloud deployment follows once the MVP is r
 
 1. **Project foundation** *(Complete)*
 2. **Database design and Supabase integration** *(Complete for initial read-only catalogue & retailer auth — `.env.local` configured, 4 core tables + RLS + indexes + triggers live, 5 sample products loading cleanly from Supabase. Pending: additive columns & the 3 secure RPCs for checkout/tracking/order management.)*
-3. **Product catalogue and inventory management** *(Student read-only catalogue complete; retailer product CRUD pending.)*
-4. **Retailer dashboard** *(In progress — email/password sign-in, session persistence via `onAuthStateChange`, protected dashboard shell showing signed-in email, sign-out, and return-to-catalogue navigation implemented. Pending: verify authenticated user owns a row in `public.stores` before exposing future retailer controls, plus product CRUD and order management.)*
-5. Student catalogue and shopping cart
-6. Order submission and order management
+3. **Product catalogue and inventory management** *(Complete — student read-only catalogue is active; authenticated retailers can resolve their owned store, view active and inactive products, add and edit products, update price and stock, and deactivate/reactivate products through RLS-protected Supabase operations.)*
+4. **Retailer dashboard** *(In progress — email/password sign-in, session persistence via `onAuthStateChange`, owned-store verification, product-management CRUD, sign-out, and return-to-catalogue navigation implemented. Pending: order management.)*
+5. Student catalogue and shopping cart *(Complete — search, category filtering, stock-aware cart, quantity controls, removal, empty/no-results/loading/error states, and NGN subtotal/total complete.)*
+6. Order submission and order management *(In progress — guest checkout form, explicit confirmation, secure `place_order(...)` RPC migration, atomic stock reservation, tracking-token/hash design, and retailer incoming-order visibility implemented. Migration must be run manually in Supabase; status-transition RPC and public tracking remain pending.)*
 7. Order status and collection information
 8. Student-facing AI chatbot
 9. n8n notifications and automation
@@ -129,3 +129,6 @@ Development starts **locally first**; cloud deployment follows once the MVP is r
 | 2026-12-21 | Currency `NGN` with `NUMERIC(12,2)` in naira | Matches local pricing directly (`price_naira`, `unit_price_naira`, `total_naira`) with exact decimal arithmetic in PostgreSQL. Authoritative totals stay server-side in SQL. |
 | 2026-12-21 | Six order statuses (`pending`, `accepted`, `rejected`, `preparing`, `ready`, `collected`) | Covers the full pickup workflow without adding student self-cancellation complexity in MVP; stock is reserved at `pending` and restored atomically if rejected. |
 | 2026-12-21 | Simple state-based view switching for catalogue vs retailer auth shell | Avoids adding a routing dependency for two views while keeping the retailer dashboard strictly gated behind an active Supabase session. Revisit routing when URL-based tracking (`/track/<token>`) is built. |
+| 2026-12-23 | Direct RLS-protected retailer product CRUD | The dashboard resolves the authenticated user's owned `stores` row, then lists and mutates products using `store_id` plus Supabase RLS ownership policies. This keeps the MVP dependency-free and avoids unnecessary database RPCs for product management. |
+| 2026-12-23 | Student catalogue cart kept in React state | The student cart is a frontend preparation experience with no database mutations or order submission. It uses active public catalogue products and caps quantities against displayed stock; authoritative availability and totals will be enforced by database logic when checkout RPCs are added. |
+| 2026-12-23 | Secure guest checkout through `place_order(...)` RPC | Guest checkout sends store, customer details, product IDs and quantities only. PostgreSQL revalidates the store/cart, locks active product rows, recalculates totals, creates order history, reserves stock atomically, and stores only a SHA-256 tracking-token hash. The migration is intentionally manual and does not change existing table schemas. |
